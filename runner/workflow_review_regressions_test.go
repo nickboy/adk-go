@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"google.golang.org/genai"
@@ -234,11 +235,15 @@ func TestRunner_WorkflowRetryPreservesCompletedChild(t *testing.T) {
 		nested       bool
 		childFailure bool
 		workflowNode bool
+		emitError    bool
 	}{
 		{name: "direct"},
 		{name: "nested", nested: true},
 		{name: "nested_body_failure", nested: true, childFailure: true},
 		{name: "workflow_node_body_failure", nested: true, childFailure: true, workflowNode: true},
+		{name: "direct_pre_child_error", emitError: true},
+		{name: "nested_body_failure_ancestor_error", nested: true, childFailure: true, emitError: true},
+		{name: "workflow_node_body_failure_ancestor_error", nested: true, childFailure: true, workflowNode: true, emitError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var chargeCalls, parentCalls, childCalls atomic.Int32
@@ -255,9 +260,22 @@ func TestRunner_WorkflowRetryPreservesCompletedChild(t *testing.T) {
 					return workflow.RunNode[string](ctx, compute, in, workflow.WithUseAsOutput())
 				}, workflow.NodeConfig{})
 			}
+			midStarted := make(chan struct{})
+			progressSent := make(chan error, 1)
 			child := charge
 			if tc.nested {
 				child = workflow.NewDynamicNode("mid", func(ctx agent.Context, in any, _ func(*session.Event) error) (string, error) {
+					if tc.emitError && parentCalls.Load() == 2 {
+						close(midStarted)
+						select {
+						case err := <-progressSent:
+							if err != nil {
+								return "", err
+							}
+						case <-time.After(5 * time.Second):
+							return "", errors.New("ancestor emit timed out")
+						}
+					}
 					out, err := workflow.RunNode[string](ctx, charge, in, workflow.WithRunID("charge"))
 					if err != nil {
 						return "", err
@@ -275,8 +293,24 @@ func TestRunner_WorkflowRetryPreservesCompletedChild(t *testing.T) {
 					t.Fatal("nested workflow construction failed")
 				}
 			}
-			p := workflow.NewDynamicNode("p", func(ctx agent.Context, in any, _ func(*session.Event) error) (string, error) {
-				parentCalls.Add(1)
+			p := workflow.NewDynamicNode("p", func(ctx agent.Context, in any, emit func(*session.Event) error) (string, error) {
+				if parentCalls.Add(1) == 2 && tc.emitError {
+					progress := session.NewEvent(ctx, ctx.InvocationID())
+					progress.ErrorCode = "transient"
+					if tc.nested {
+						// Persist the ancestor error after mid starts but before it calls charge.
+						go func() {
+							select {
+							case <-midStarted:
+								progressSent <- emit(progress)
+							case <-ctx.Done():
+							case <-time.After(5 * time.Second):
+							}
+						}()
+					} else if err := emit(progress); err != nil {
+						return "", err
+					}
+				}
 				out, err := workflow.RunNode[string](ctx, child, in, workflow.WithRunID("charge"))
 				if err != nil {
 					return "", err

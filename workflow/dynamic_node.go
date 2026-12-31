@@ -142,9 +142,17 @@ func (n *dynamicNode[IN, OUT]) Run(ctx agent.Context, input any) iter.Seq2[*sess
 			SubScheduler:       &sub,
 			OutputForAncestors: &outputForAncestors,
 		}
+		if activationCtx.Value(enclosingDynamicKey{}) == nil {
+			base := context.WithValue(activationCtx, enclosingDynamicKey{}, struct{}{})
+			delta.InvocationContextDelta = &agent.InvocationContextDelta{Context: &base}
+		}
 		orchestratorCtx := activationCtx.WithDelta(delta)
 
-		out, err := n.fn(orchestratorCtx, typedInput, emit)
+		bodyEmit := func(ev *session.Event) error {
+			ds.rehydrateBeforeEmit(ev)
+			return emit(ev)
+		}
+		out, err := n.fn(orchestratorCtx, typedInput, bodyEmit)
 		failed = (err != nil && !errors.Is(err, ErrNodeInterrupted) && !errors.Is(err, ErrNodeWaitingForOutput)) ||
 			activationCtx.Err() != nil
 		if !failed && err == nil {

@@ -27,6 +27,14 @@ import (
 	"google.golang.org/adk/v2/session"
 )
 
+// enclosingDynamicKey marks a context whose DynamicNode children must
+// rehydrate eagerly because a concurrent live DynamicNode body (or a
+// detached sibling item in ParallelWorker) can persist an event that
+// affects their cache before their first RunNode. Unlike SubScheduler,
+// it survives WorkflowNode and Workflow.Run boundaries (which clear
+// SubScheduler), matching detachedRunsKey and failureInventoryKey.
+type enclosingDynamicKey struct{}
+
 // dynamicSubScheduler runs the children of one dynamic-node activation.
 type dynamicSubScheduler struct {
 	parentPath string
@@ -38,6 +46,12 @@ type dynamicSubScheduler struct {
 	// itself a WithUseAsOutput child. Mirrors adk-python's
 	// Context._output_for_ancestors.
 	outputForAncestors []string
+
+	// rehydrateOnce runs rehydrateCache at most once: on the first
+	// awaitOrLead call, before a body emit that rehydrateCache inspects,
+	// or eagerly at construction when nested inside a live DynamicNode.
+	// Always entered outside mu (rehydrateCache acquires mu itself).
+	rehydrateOnce sync.Once
 
 	// mu guards everything below. Never held across child.Run, nor
 	// across the wait in awaitOrLead.
@@ -175,9 +189,11 @@ func (d *outputDelegation) output() (any, bool) {
 func newDynamicSubScheduler(parent agent.Context, parentPath string, emitUp func(*session.Event) error) agent.DynamicSubScheduler {
 	ancestors := []string{}
 	var enclosing *dynamicSubScheduler
+	var nested bool
 	if parent != nil {
 		ancestors = parent.OutputForAncestors()
 		enclosing, _ = parent.SubScheduler().(*dynamicSubScheduler)
+		nested = enclosing != nil || parent.Value(enclosingDynamicKey{}) != nil
 	}
 	s := &dynamicSubScheduler{
 		parentPath:         parentPath,
@@ -190,15 +206,37 @@ func newDynamicSubScheduler(parent agent.Context, parentPath string, emitUp func
 		inflightByPath:     map[string]*inflightRun{},
 		failedPaths:        map[string]struct{}{},
 	}
-	s.rehydrateCache()
+	if nested {
+		s.rehydrateOnce.Do(s.rehydrateCache)
+	}
 	return s
+}
+
+// rehydrateBeforeEmit freezes the replay cache before a dynamic body
+// emits a non-partial event that rehydrateCache would inspect once
+// persisted. NodeInfo is not required for outcome or failure metadata
+// because the scheduler stamps an empty Path with parentPath before
+// persisting. Ordinary emits stay lazy.
+func (s *dynamicSubScheduler) rehydrateBeforeEmit(ev *session.Event) {
+	if ev == nil || ev.Partial {
+		return
+	}
+	_, hasFailedPaths := ev.CustomMetadata[workflowFailedChildPathsKey]
+	isChildPath := ev.NodeInfo != nil &&
+		strings.HasPrefix(ev.NodeInfo.Path, s.parentPath) &&
+		strings.HasPrefix(ev.NodeInfo.Path[len(s.parentPath):], "/")
+	if hasFailedPaths || workflowNodeOutcome(ev) != "" || isChildPath {
+		s.rehydrateOnce.Do(s.rehydrateCache)
+	}
 }
 
 // rehydrateCache repopulates resultByPath from session history so a
 // resumed orchestrator (which re-runs from the top) serves already
 // completed children from cache instead of re-executing them. Each
 // child's terminal event carries its childPath in NodeInfo.Path and a
-// non-nil Output; keyed by childPath.
+// non-nil Output; keyed by childPath. It runs lazily via rehydrateOnce
+// unless nested inside a live DynamicNode. Keep rehydrateBeforeEmit in
+// sync with every event condition this scan reacts to.
 //
 // Only events from the current invocation are considered. Auto-counter
 // run-ids reset to 1 on every fresh activation, so a later user turn
@@ -319,12 +357,17 @@ func (s *dynamicSubScheduler) runNode(child Node, input any, opts runNodeOptions
 	}
 
 	var ss agent.DynamicSubScheduler = s
+	icDelta := &agent.InvocationContextDelta{Branch: &childBranch, IsolationScope: &childScope}
+	if s.parentCtx.Value(enclosingDynamicKey{}) == nil {
+		base := context.WithValue(s.parentCtx, enclosingDynamicKey{}, struct{}{})
+		icDelta.Context = &base
+	}
 	delta := &agent.CommonContextDelta{
 		Path:                   &childPath,
 		RunID:                  &runID,
 		SubScheduler:           &ss,
 		OutputForAncestors:     &childAncestors,
-		InvocationContextDelta: &agent.InvocationContextDelta{Branch: &childBranch, IsolationScope: &childScope},
+		InvocationContextDelta: icDelta,
 	}
 
 	childCtx := s.parentCtx.WithDelta(delta)
@@ -682,6 +725,7 @@ func waitsForOutput(node Node) bool {
 // outcome is then that cancellation — the leader keeps the slot and
 // finishes on its own.
 func (s *dynamicSubScheduler) awaitOrLead(childPath string) (runResult, bool) {
+	s.rehydrateOnce.Do(s.rehydrateCache)
 	s.mu.Lock()
 	if out, ok := s.resultByPath[childPath]; ok {
 		s.mu.Unlock()

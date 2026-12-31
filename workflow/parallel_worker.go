@@ -15,6 +15,7 @@
 package workflow
 
 import (
+	"context"
 	"fmt"
 	"iter"
 	"reflect"
@@ -94,6 +95,17 @@ func (n *ParallelWorker) Run(ctx agent.Context, input any) iter.Seq2[*session.Ev
 			event.Output = []any{}
 			yield(event, nil)
 			return
+		}
+
+		if nItems > 1 && detachedRunsFrom(workerCtx) != nil && workerCtx.Value(enclosingDynamicKey{}) == nil {
+			// Items share workerCtx.Path(). Normal item events are suppressed
+			// by runWrappedOnce, but a returned item's detached RunNode child
+			// still forwards events via detachedRuns into the session, where a
+			// sibling item's lazy rehydrateCache could observe them.
+			base := context.WithValue(workerCtx, enclosingDynamicKey{}, struct{}{})
+			workerCtx = workerCtx.WithDelta(&agent.CommonContextDelta{
+				InvocationContextDelta: &agent.InvocationContextDelta{Context: &base},
+			})
 		}
 
 		outputs := make([]any, nItems)
